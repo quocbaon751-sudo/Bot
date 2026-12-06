@@ -1,5 +1,4 @@
 import os
-import re
 import asyncio
 import logging
 from urllib.parse import urlparse
@@ -14,7 +13,10 @@ from telegram.ext import (
     filters
 )
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
 
 TOKEN = os.getenv("BOT_TOKEN")
 MAX_WAIT = 45
@@ -29,6 +31,8 @@ def valid_url(url):
 
 
 async def resolve_browser(url):
+    browser = None
+
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(
@@ -49,19 +53,21 @@ async def resolve_browser(url):
             for _ in range(MAX_WAIT):
                 await asyncio.sleep(1)
 
-                current_url = page.url
-
-                if current_url != start_url:
+                if page.url != start_url:
+                    result = page.url
                     await browser.close()
-                    return current_url
+                    return result
 
             title = await page.title()
-            text = await page.locator("body").inner_text(
-                timeout=5000
-            )
+
+            try:
+                text = await page.locator("body").inner_text(
+                    timeout=5000
+                )
+            except Exception:
+                text = "Không đọc được nội dung trang."
 
             current_url = page.url
-            await browser.close()
 
             return {
                 "url": current_url,
@@ -69,9 +75,16 @@ async def resolve_browser(url):
                 "text": text[:2500]
             }
 
-    except Exception as error:
-        logging.warning("Browser error: %s", error)
+    except Exception:
+        logging.exception("Lỗi trình duyệt")
         return None
+
+    finally:
+        if browser:
+            try:
+                await browser.close()
+            except Exception:
+                pass
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -81,11 +94,62 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def handle_link(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
     url = update.message.text.strip()
 
     if not valid_url(url):
         await update.message.reply_text("Link không hợp lệ!")
         return
 
-    message
+    message = await update.message.reply_text(
+        "🌐 Đang mở trình duyệt và phân tích..."
+    )
+
+    result = await resolve_browser(url)
+
+    if isinstance(result, str) and valid_url(result):
+        await message.edit_text(
+            "✅ Đã phát hiện chuyển hướng:\n\n"
+            + result
+        )
+
+    elif isinstance(result, dict):
+        await message.edit_text(
+            "🔎 Chưa tìm thấy link cuối.\n\n"
+            f"Tiêu đề: {result['title']}\n\n"
+            f"Nội dung trang:\n{result['text']}\n\n"
+            f"Link hiện tại:\n{result['url']}"
+        )
+
+    else:
+        await message.edit_text(
+            "❌ Không thể mở trang.\n"
+            "Có thể trang chặn trình duyệt tự động hoặc bị lỗi."
+        )
+
+
+def main():
+    if not TOKEN:
+        raise ValueError("Thiếu BOT_TOKEN trong Env Vars")
+
+    app = Application.builder().token(TOKEN).build()
+
+    app.add_handler(CommandHandler("start", start))
+
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            handle_link
+        )
+    )
+
+    logging.info("BaoLinkBot V3 đang khởi động...")
+
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
