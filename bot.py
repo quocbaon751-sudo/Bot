@@ -14,7 +14,7 @@ from telegram.ext import (
 )
 
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
 
@@ -25,7 +25,10 @@ MAX_WAIT = 45
 def valid_url(url):
     try:
         parsed = urlparse(url)
-        return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+        return (
+            parsed.scheme in ("http", "https")
+            and bool(parsed.netloc)
+        )
     except Exception:
         return False
 
@@ -35,12 +38,23 @@ async def resolve_browser(url):
 
     try:
         async with async_playwright() as p:
+
             browser = await p.chromium.launch(
                 headless=True,
-                args=["--no-sandbox"]
+                args=[
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu"
+                ]
             )
 
-            page = await browser.new_page()
+            page = await browser.new_page(
+                user_agent=(
+                    "Mozilla/5.0 (Linux; Android 10) "
+                    "AppleWebKit/537.36 "
+                    "Chrome/120.0.0.0 Mobile Safari/537.36"
+                )
+            )
 
             await page.goto(
                 url,
@@ -54,30 +68,33 @@ async def resolve_browser(url):
                 await asyncio.sleep(1)
 
                 if page.url != start_url:
-                    result = page.url
-                    await browser.close()
-                    return result
+                    return {
+                        "redirect": page.url
+                    }
 
             title = await page.title()
 
             try:
                 text = await page.locator("body").inner_text(
-                    timeout=5000
+                    timeout=10000
                 )
             except Exception:
                 text = "Không đọc được nội dung trang."
 
-            current_url = page.url
-
             return {
-                "url": current_url,
+                "url": page.url,
                 "title": title,
                 "text": text[:2500]
             }
 
-    except Exception:
-        logging.exception("Lỗi trình duyệt")
-        return None
+    except Exception as error:
+        logging.exception("Browser error")
+
+        return {
+            "error": (
+                f"{type(error).__name__}: {error}"
+            )
+        }
 
     finally:
         if browser:
@@ -87,7 +104,10 @@ async def resolve_browser(url):
                 pass
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
     await update.message.reply_text(
         "Xin chào! Mình là BaoLinkBot V3.\n\n"
         "Gửi link để mình phân tích bằng trình duyệt."
@@ -101,7 +121,9 @@ async def handle_link(
     url = update.message.text.strip()
 
     if not valid_url(url):
-        await update.message.reply_text("Link không hợp lệ!")
+        await update.message.reply_text(
+            "❌ Link không hợp lệ!"
+        )
         return
 
     message = await update.message.reply_text(
@@ -110,34 +132,55 @@ async def handle_link(
 
     result = await resolve_browser(url)
 
-    if isinstance(result, str) and valid_url(result):
+    if not isinstance(result, dict):
         await message.edit_text(
-            "✅ Đã phát hiện chuyển hướng:\n\n"
-            + result
+            "❌ Không nhận được kết quả."
         )
+        return
 
-    elif isinstance(result, dict):
+    if "error" in result:
         await message.edit_text(
-            "🔎 Chưa tìm thấy link cuối.\n\n"
-            f"Tiêu đề: {result['title']}\n\n"
-            f"Nội dung trang:\n{result['text']}\n\n"
-            f"Link hiện tại:\n{result['url']}"
+            "❌ Lỗi mở trình duyệt:\n\n"
+            + result["error"][:3000]
         )
+        return
 
-    else:
+    if "redirect" in result:
         await message.edit_text(
-            "❌ Không thể mở trang.\n"
-            "Có thể trang chặn trình duyệt tự động hoặc bị lỗi."
+            "✅ Phát hiện chuyển hướng:\n\n"
+            + result["redirect"]
         )
+        return
+
+    await message.edit_text(
+        "🔎 Chưa tìm thấy link cuối.\n\n"
+        f"Tiêu đề: {result['title']}\n\n"
+        f"Nội dung trang:\n{result['text']}\n\n"
+        f"Link hiện tại:\n{result['url']}"
+    )
+
+
+async def error_handler(
+    update: object,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    logging.exception(
+        "Telegram error",
+        exc_info=context.error
+    )
 
 
 def main():
     if not TOKEN:
-        raise ValueError("Thiếu BOT_TOKEN trong Env Vars")
+        raise ValueError(
+            "Thiếu BOT_TOKEN trong Env Vars"
+        )
 
     app = Application.builder().token(TOKEN).build()
 
-    app.add_handler(CommandHandler("start", start))
+    app.add_handler(
+        CommandHandler("start", start)
+    )
 
     app.add_handler(
         MessageHandler(
@@ -145,6 +188,8 @@ def main():
             handle_link
         )
     )
+
+    app.add_error_handler(error_handler)
 
     logging.info("BaoLinkBot V3 đang khởi động...")
 
