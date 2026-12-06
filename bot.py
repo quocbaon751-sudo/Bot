@@ -2,10 +2,9 @@ import os
 import re
 import asyncio
 import logging
-from urllib.parse import urljoin, urlparse, unquote
-from html.parser import HTMLParser
+from urllib.parse import urlparse
 
-import aiohttp
+from playwright.async_api import async_playwright
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -18,49 +17,7 @@ from telegram.ext import (
 logging.basicConfig(level=logging.INFO)
 
 TOKEN = os.getenv("BOT_TOKEN")
-MAX_REDIRECTS = 10
-
-
-class LinkParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.links = []
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-
-        if tag == "meta":
-            if attrs.get("http-equiv", "").lower() == "refresh":
-                content = attrs.get("content", "")
-                match = re.search(
-                    r"url\s*=\s*['\"]?([^'\"]+)",
-                    content,
-                    re.I
-                )
-                if match:
-                    self.links.append(match.group(1))
-
-        if tag == "a":
-            href = attrs.get("href")
-            if href:
-                self.links.append(href)
-
-
-def find_js_urls(html):
-    patterns = [
-        r'window\.location\.href\s*=\s*["\']([^"\']+)',
-        r'window\.location\s*=\s*["\']([^"\']+)',
-        r'location\.href\s*=\s*["\']([^"\']+)',
-        r'location\.replace\(["\']([^"\']+)',
-        r'location\.assign\(["\']([^"\']+)',
-    ]
-
-    found = []
-
-    for pattern in patterns:
-        found.extend(re.findall(pattern, html, re.I))
-
-    return found
+MAX_WAIT = 45
 
 
 def valid_url(url):
@@ -71,40 +28,56 @@ def valid_url(url):
         return False
 
 
-async def resolve(session, url):
+async def resolve_browser(url):
     try:
-        async with session.get(
-            url,
-            allow_redirects=True,
-            timeout=aiohttp.ClientTimeout(total=20)
-        ) as response:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(
+                headless=True,
+                args=["--no-sandbox"]
+            )
 
-            final_url = str(response.url)
-            html = await response.text(errors="ignore")
+            page = await browser.new_page()
 
-            parser = LinkParser()
-            parser.feed(html)
+            await page.goto(
+                url,
+                wait_until="domcontentloaded",
+                timeout=30000
+            )
 
-            candidates = parser.links + find_js_urls(html)
+            start_url = page.url
 
-            for candidate in candidates:
-                candidate = unquote(candidate.strip())
-                candidate = urljoin(final_url, candidate)
+            for _ in range(MAX_WAIT):
+                await asyncio.sleep(1)
 
-                if valid_url(candidate) and candidate != final_url:
-                    return candidate
+                current_url = page.url
 
-            return final_url
+                if current_url != start_url:
+                    await browser.close()
+                    return current_url
+
+            title = await page.title()
+            text = await page.locator("body").inner_text(
+                timeout=5000
+            )
+
+            current_url = page.url
+            await browser.close()
+
+            return {
+                "url": current_url,
+                "title": title,
+                "text": text[:2500]
+            }
 
     except Exception as error:
-        logging.warning("Resolve error: %s", error)
+        logging.warning("Browser error: %s", error)
         return None
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Xin chào! Mình là BaoLinkBot.\n\n"
-        "Gửi link để mình phân tích và tìm đường dẫn đích."
+        "Xin chào! Mình là BaoLinkBot V3.\n\n"
+        "Gửi link để mình phân tích bằng trình duyệt."
     )
 
 
@@ -115,67 +88,4 @@ async def handle_link(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Link không hợp lệ!")
         return
 
-    message = await update.message.reply_text(
-        "🔎 Đang phân tích đường dẫn..."
-    )
-
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Linux; Android 10) "
-            "AppleWebKit/537.36 Chrome/120 Safari/537.36"
-        )
-    }
-
-    try:
-        async with aiohttp.ClientSession(headers=headers) as session:
-
-            current = url
-            visited = {current}
-
-            for _ in range(MAX_REDIRECTS):
-                result = await resolve(session, current)
-
-                if not result or result in visited:
-                    break
-
-                visited.add(result)
-                current = result
-
-        if current != url:
-            text = (
-                "✅ Đã tìm thấy đường dẫn:\n\n"
-                f"{current}"
-            )
-        else:
-            text = (
-                "⚠️ Chưa tìm được link đích.\n\n"
-                "Trang có thể yêu cầu JavaScript, "
-                "đếm ngược hoặc tương tác trình duyệt.\n\n"
-                f"Link hiện tại:\n{current}"
-            )
-
-        await message.edit_text(text)
-
-    except Exception as error:
-        await message.edit_text(f"❌ Lỗi xử lý: {error}")
-
-
-def main():
-    if not TOKEN:
-        raise ValueError("Thiếu BOT_TOKEN")
-
-    app = Application.builder().token(TOKEN).build()
-
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            handle_link
-        )
-    )
-
-    app.run_polling()
-
-
-if __name__ == "__main__":
-    main()
+    message
